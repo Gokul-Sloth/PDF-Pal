@@ -122,7 +122,7 @@ docker compose down
 | **Frontend** | React 18, Vite, Tailwind CSS |
 | **PDF Manipulation** | `pdf-lib` — document properties & generation |
 | **Rendering** | `pdfjs-dist` (PDF.js) — canvas rendering & image extraction |
-| **Compression / Merge / Split** | Ghostscript WebAssembly (`gs-worker.wasm`) — native-grade processing in the browser |
+| **Compression / Merge / Split** | Ghostscript 10.08.1 WebAssembly (`gs.wasm`) — native-grade processing in the browser |
 | **Production Serving** | Nginx (Alpine) via Docker |
 
 ## Project Structure
@@ -134,14 +134,15 @@ PDF-Pal/
 │   ├── components/           # Reusable UI components
 │   ├── lib/
 │   │   ├── background-worker.js
-│   │   ├── gs-worker.js      # Ghostscript Emscripten module
-│   │   ├── gs-worker.wasm    # Ghostscript WebAssembly binary
+│   │   ├── gs.js             # Ghostscript Emscripten module (generated)
+│   │   ├── gs.wasm           # Ghostscript WebAssembly binary (generated)
 │   │   ├── pdfjs-to-images.js
 │   │   └── worker-init.js
 │   ├── utils/                # Utility functions
 │   ├── App.jsx
 │   ├── index.css
 │   └── main.jsx
+├── ghostscript/Dockerfile    # Builds Ghostscript as WebAssembly
 ├── Dockerfile                # Multi-stage build (Node → Nginx)
 ├── docker-compose.yml        # Production compose config
 ├── nginx.conf                # Nginx config (SPA, WASM, caching)
@@ -160,6 +161,14 @@ The `base` path in `vite.config.js` is configurable via the `VITE_BASE_PATH` env
 |---|---|---|
 | **Docker** (default) | `/` | No env var needed |
 | **GitHub Pages** | `/PDF-Pal/` | `VITE_BASE_PATH=/PDF-Pal/ npm run build` |
+
+## Updating Ghostscript
+
+`src/lib/gs.js` and `src/lib/gs.wasm` are built from the official Ghostscript source. To update them, set `GS_VERSION` in `ghostscript/Dockerfile` and run:
+
+```bash
+docker build --output src/lib ghostscript
+```
 
 ## Contributing
 

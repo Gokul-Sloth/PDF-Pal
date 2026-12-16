@@ -1,3 +1,5 @@
+import loadGhostscript from "./gs.js";
+
 // Utility function to parse command arguments properly
 function parseCommandArgs(commandStr) {
   const args = [];
@@ -66,7 +68,7 @@ function buildAdvancedArgs(advancedSettings, baseArgs) {
 }
 
 // Utility function to validate arguments
-function validateArgs(args, operation) {
+function validateArgs(args) {
   if (!args || args.length === 0) {
     throw new Error('No arguments provided');
   }
@@ -86,449 +88,133 @@ function validateArgs(args, operation) {
   return true;
 }
 
-function loadScript() {
-  import("./gs-worker.js");
+// Device and output arguments shared by every built-in operation
+function buildBaseArgs({ pdfSetting, advancedSettings, showTerminalOutput, showProgressBar }) {
+  const args = ["-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4"];
+
+  if (pdfSetting) {
+    args.push(`-dPDFSETTINGS=${pdfSetting}`);
+  }
+
+  args.push("-dNOPAUSE");
+
+  // The progress bar and live output both need Ghostscript's page messages
+  if (!showTerminalOutput && !showProgressBar) {
+    args.push("-dQUIET");
+  }
+
+  args.push("-dBATCH");
+
+  return buildAdvancedArgs(advancedSettings, args);
 }
 
-var Module;
+function buildPageRangeArgs(splitRange) {
+  if (!splitRange || !splitRange.startPage || !splitRange.endPage) {
+    throw new Error('Page range not specified for split operation');
+  }
 
-function _GSPS2PDF(
-  dataStruct,
-  responseCallback,
-) {
+  const startPage = parseInt(splitRange.startPage, 10);
+  const endPage = parseInt(splitRange.endPage, 10);
+
+  if (isNaN(startPage) || isNaN(endPage) || startPage < 1 || endPage < startPage) {
+    throw new Error('Invalid page range specified');
+  }
+
+  return [`-dFirstPage=${startPage}`, `-dLastPage=${endPage}`];
+}
+
+function buildArgs(dataStruct, inputNames) {
+  const { operation, customCommand, splitRange } = dataStruct;
+
+  if (customCommand && customCommand.trim()) {
+    const args = parseCommandArgs(customCommand.trim());
+    validateArgs(args);
+    return args;
+  }
+
+  const args = operation === 'split'
+    ? [...buildBaseArgs({ ...dataStruct, pdfSetting: null }), ...buildPageRangeArgs(splitRange)]
+    : buildBaseArgs(dataStruct);
+
+  return [...args, "-sOutputFile=output.pdf", ...inputNames];
+}
+
+async function readInput(url, index) {
   try {
-    const { operation, customCommand, pdfSetting, files, splitRange, advancedSettings, showTerminalOutput, showProgressBar } = dataStruct;
-    
-    // Handle multiple files for merge operation
-    if (operation === 'merge' && files && files.length > 1) {
-      return _GSMergePDF(dataStruct, responseCallback);
+    const response = await fetch(url);
+    return new Uint8Array(await response.arrayBuffer());
+  } catch (e) {
+    throw new Error(`Failed to load input file ${index + 1}`);
+  }
+}
+
+// Ghostscript finishes "successfully" with a blank or incomplete PDF when it cannot
+// open an input, so the messages have to be checked as well as the exit code.
+function findFailure(lines, exitCode) {
+  if (lines.some(line => line.includes('requires a password'))) {
+    return 'This PDF is password-protected. Remove the password and try again.';
+  }
+  if (lines.some(line => line.includes("Couldn't initialise file"))) {
+    return 'This PDF is damaged or incomplete and could not be opened.';
+  }
+  if (exitCode !== 0) {
+    const reason = lines.find(line => /error|unknown/i.test(line));
+    return `Ghostscript could not process this file. ${reason ? reason.trim() : `Exit code ${exitCode}`}`;
+  }
+  return null;
+}
+
+// Run one Ghostscript job. Each job gets its own worker, so the module is never reused.
+async function runGhostscript(dataStruct) {
+  const { operation, files, psDataURL, showTerminalOutput, showProgressBar } = dataStruct;
+
+  const isMerge = operation === 'merge';
+  const inputs = await Promise.all((isMerge ? files : [psDataURL]).map(readInput));
+  const inputNames = isMerge ? inputs.map((_, index) => `input${index}.pdf`) : ["input.pdf"];
+
+  const args = buildArgs(dataStruct, inputNames);
+  console.log('Ghostscript args:', args);
+
+  // Ghostscript reports problems on either stream
+  const lines = [];
+  const handleOutput = (text) => {
+    console.log('GS:', text);
+    lines.push(text);
+    if (showTerminalOutput || showProgressBar) {
+      self.postMessage({ type: 'progress', data: text });
     }
-    
-    // Handle split operation
-    if (operation === 'split') {
-      return _GSSplitPDF(dataStruct, responseCallback);
-    }
-    
-    // Handle single file operations (compress)
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", dataStruct.psDataURL);
-    xhr.responseType = "arraybuffer";
-    xhr.onerror = function () {
-      responseCallback({ error: 'Failed to load input file' });
-    };
-    xhr.onload = function () {
-      try {
-        console.log('onload')
-        
-        // Generate args based on operation and settings
-        let args = [];
-        
-        if (customCommand && customCommand.trim()) {
-          // Parse custom command properly
-          args = parseCommandArgs(customCommand.trim());
-          validateArgs(args, operation);
-        } else {
-          // Use predefined settings
-          args = [
-            "-sDEVICE=pdfwrite",
-            "-dCompatibilityLevel=1.4",
-            "-dNOPAUSE",
-            "-dBATCH",
-            "-sOutputFile=output.pdf"
-          ];
-          
-          // Add or remove -dQUIET based on terminal output or progress bar settings
-          if (!showTerminalOutput && !showProgressBar) {
-            args.splice(4, 0, "-dQUIET");
-          }
-          
-          // Add PDF settings based on operation
-          if (operation === 'compress' && pdfSetting) {
-            args.splice(2, 0, `-dPDFSETTINGS=${pdfSetting}`);
-          }
-          
-          // Apply advanced settings if provided
-          if (advancedSettings) {
-            args = buildAdvancedArgs(advancedSettings, args);
-          }
-          
-          args.push("input.pdf");
-        }
-        
-        console.log('Ghostscript args:', args);
-        
-        //set up EMScripten environment
-        Module = {
-          preRun: [
-            function () {
-              try {
-                self.Module.FS.writeFile("input.pdf", new Uint8Array(xhr.response));
-              } catch (e) {
-                console.error('Error writing input file:', e);
-                responseCallback({ error: 'Failed to write input file: ' + e.message });
-              }
-            },
-          ],
-          postRun: [
-            function () {
-              try {
-                var uarray = self.Module.FS.readFile("output.pdf", { encoding: "binary" });
-                var blob = new Blob([uarray], { type: "application/octet-stream" });
-                var pdfDataURL = self.URL.createObjectURL(blob);
-                responseCallback({ pdfDataURL: pdfDataURL, url: dataStruct.url });
-                
-                // Cleanup filesystem
-                try {
-                  self.Module.FS.unlink("input.pdf");
-                  self.Module.FS.unlink("output.pdf");
-                } catch (cleanupError) {
-                  console.warn('Cleanup warning:', cleanupError);
-                }
-              } catch (e) {
-                console.error('Error reading output file:', e);
-                responseCallback({ error: 'Failed to generate output file: ' + e.message });
-              }
-            },
-          ],
-          arguments: args,
-          print: function (text) { 
-            console.log('GS:', text); 
-            // Send terminal output when either terminal output or progress bar is enabled
-            if (showTerminalOutput || showProgressBar) {
-              self.postMessage({ type: 'progress', data: text });
-            }
-          },
-          printErr: function (text) { 
-            console.error('GS Error:', text); 
-            if (text.includes('Error') || text.includes('Fatal')) {
-              responseCallback({ error: 'Ghostscript error: ' + text });
-            }
-          },
-          totalDependencies: 0,
-          noExitRuntime: 1
-        };
-        
-        if (!self.Module) {
-          self.Module = Module;
-          loadScript();
-        } else {
-          self.Module["calledRun"] = false;
-          self.Module["postRun"] = Module.postRun;
-          self.Module["preRun"] = Module.preRun;
-          self.Module.callMain();
-        }
-      } catch (e) {
-        console.error('Error in processing:', e);
-        responseCallback({ error: 'Processing error: ' + e.message });
-      }
-    };
-    xhr.send();
-  } catch (e) {
-    console.error('Error in _GSPS2PDF:', e);
-    responseCallback({ error: 'Initialization error: ' + e.message });
-  }
-}
+  };
 
-// Handle PDF merging
-function _GSMergePDF(dataStruct, responseCallback) {
+  const gs = await loadGhostscript({ print: handleOutput, printErr: handleOutput });
+  inputs.forEach((bytes, index) => gs.FS.writeFile(inputNames[index], bytes));
+
+  const failure = findFailure(lines, gs.callMain(args));
+  if (failure) {
+    throw new Error(failure);
+  }
+
+  let output;
   try {
-    const { files, customCommand, pdfSetting, advancedSettings, showTerminalOutput, showProgressBar } = dataStruct;
-    let filesLoaded = 0;
-    const fileData = [];
-    let hasError = false;
-    
-    // Load all files
-    files.forEach((fileUrl, index) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("GET", fileUrl);
-      xhr.responseType = "arraybuffer";
-      xhr.onerror = function () {
-        if (!hasError) {
-          hasError = true;
-          responseCallback({ error: `Failed to load file ${index + 1}` });
-        }
-      };
-      xhr.onload = function () {
-        if (hasError) return;
-        
-        try {
-          fileData[index] = new Uint8Array(xhr.response);
-          filesLoaded++;
-          
-          if (filesLoaded === files.length) {
-            // All files loaded, proceed with merge
-            let args = [];
-            
-            if (customCommand && customCommand.trim()) {
-              args = parseCommandArgs(customCommand.trim());
-              validateArgs(args, 'merge');
-            } else {
-              args = [
-                "-sDEVICE=pdfwrite",
-                "-dCompatibilityLevel=1.4",
-                "-dNOPAUSE",
-                "-dBATCH",
-                "-sOutputFile=output.pdf"
-              ];
-              
-              // Add or remove -dQUIET based on terminal output or progress bar settings
-              if (!showTerminalOutput && !showProgressBar) {
-                args.splice(4, 0, "-dQUIET");
-              }
-              
-              if (pdfSetting) {
-                args.splice(2, 0, `-dPDFSETTINGS=${pdfSetting}`);
-              }
-              
-              // Apply advanced settings if provided
-              if (advancedSettings) {
-                // Create temp args without input files for advanced settings
-                const tempArgs = [...args];
-                args = buildAdvancedArgs(advancedSettings, tempArgs);
-              }
-              
-              // Add input files
-              for (let i = 0; i < files.length; i++) {
-                args.push(`input${i}.pdf`);
-              }
-            }
-            
-            console.log('Merge args:', args);
-            
-            Module = {
-              preRun: [
-                function () {
-                  try {
-                    // Write all input files
-                    fileData.forEach((data, index) => {
-                      self.Module.FS.writeFile(`input${index}.pdf`, data);
-                    });
-                  } catch (e) {
-                    console.error('Error writing input files:', e);
-                    responseCallback({ error: 'Failed to write input files: ' + e.message });
-                  }
-                },
-              ],
-              postRun: [
-                function () {
-                  try {
-                    var uarray = self.Module.FS.readFile("output.pdf", { encoding: "binary" });
-                    var blob = new Blob([uarray], { type: "application/octet-stream" });
-                    var pdfDataURL = self.URL.createObjectURL(blob);
-                    responseCallback({ pdfDataURL: pdfDataURL, operation: 'merge' });
-                    
-                    // Cleanup filesystem
-                    try {
-                      for (let i = 0; i < files.length; i++) {
-                        self.Module.FS.unlink(`input${i}.pdf`);
-                      }
-                      self.Module.FS.unlink("output.pdf");
-                    } catch (cleanupError) {
-                      console.warn('Merge cleanup warning:', cleanupError);
-                    }
-                  } catch (e) {
-                    console.error('Error reading merge output:', e);
-                    responseCallback({ error: 'Failed to generate merged file: ' + e.message });
-                  }
-                },
-              ],
-              arguments: args,
-              print: function (text) { 
-                console.log('GS Merge:', text); 
-                // Send terminal output when either terminal output or progress bar is enabled
-                if (showTerminalOutput || showProgressBar) {
-                  self.postMessage({ type: 'progress', data: text });
-                }
-              },
-              printErr: function (text) { 
-                console.error('GS Merge Error:', text);
-                if (text.includes('Error') || text.includes('Fatal')) {
-                  responseCallback({ error: 'Ghostscript merge error: ' + text });
-                }
-              },
-              totalDependencies: 0,
-              noExitRuntime: 1
-            };
-            
-            if (!self.Module) {
-              self.Module = Module;
-              loadScript();
-            } else {
-              self.Module["calledRun"] = false;
-              self.Module["postRun"] = Module.postRun;
-              self.Module["preRun"] = Module.preRun;
-              self.Module.callMain();
-            }
-          }
-        } catch (e) {
-          if (!hasError) {
-            hasError = true;
-            console.error('Error processing merge file:', e);
-            responseCallback({ error: 'Error processing merge file: ' + e.message });
-          }
-        }
-      };
-      xhr.send();
-    });
+    output = gs.FS.readFile("output.pdf");
   } catch (e) {
-    console.error('Error in _GSMergePDF:', e);
-    responseCallback({ error: 'Merge initialization error: ' + e.message });
+    throw new Error('Ghostscript did not create output.pdf');
   }
+
+  const blob = new Blob([output], { type: "application/octet-stream" });
+  return { pdfDataURL: self.URL.createObjectURL(blob), operation };
 }
 
-// Handle PDF splitting
-function _GSSplitPDF(dataStruct, responseCallback) {
-  try {
-    const { psDataURL, customCommand, splitRange, advancedSettings, showTerminalOutput, showProgressBar } = dataStruct;
-    
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", psDataURL);
-    xhr.responseType = "arraybuffer";
-    xhr.onerror = function () {
-      responseCallback({ error: 'Failed to load input file for splitting' });
-    };
-    xhr.onload = function () {
-      try {
-        console.log('split onload');
-        let args = [];
-        
-        if (customCommand && customCommand.trim()) {
-          args = parseCommandArgs(customCommand.trim());
-          validateArgs(args, 'split');
-        } else {
-          args = [
-            "-sDEVICE=pdfwrite",
-            "-dCompatibilityLevel=1.4",
-            "-dNOPAUSE",
-            "-dBATCH"
-          ];
-          
-          // Add or remove -dQUIET based on terminal output or progress bar settings
-          if (!showTerminalOutput && !showProgressBar) {
-            args.splice(3, 0, "-dQUIET");
-          }
-          
-          if (splitRange && splitRange.startPage && splitRange.endPage) {
-            const startPage = parseInt(splitRange.startPage);
-            const endPage = parseInt(splitRange.endPage);
-            
-            if (isNaN(startPage) || isNaN(endPage) || startPage < 1 || endPage < startPage) {
-              responseCallback({ error: 'Invalid page range specified' });
-              return;
-            }
-            
-            args.push(`-dFirstPage=${startPage}`);
-            args.push(`-dLastPage=${endPage}`);
-          } else {
-            responseCallback({ error: 'Page range not specified for split operation' });
-            return;
-          }
-          
-          // Apply advanced settings if provided (but keep split-specific args at the end)
-          if (advancedSettings) {
-            const tempArgs = [...args.slice(0, -2)]; // Remove FirstPage and LastPage temporarily
-            const splitArgs = args.slice(-2); // Keep FirstPage and LastPage
-            const processedArgs = buildAdvancedArgs(advancedSettings, tempArgs);
-            args = [...processedArgs, ...splitArgs];
-          }
-          
-          args.push("-sOutputFile=output.pdf");
-          args.push("input.pdf");
-        }
-        
-        console.log('Split args:', args);
-        
-        Module = {
-          preRun: [
-            function () {
-              try {
-                self.Module.FS.writeFile("input.pdf", new Uint8Array(xhr.response));
-              } catch (e) {
-                console.error('Error writing split input file:', e);
-                responseCallback({ error: 'Failed to write input file for splitting: ' + e.message });
-              }
-            },
-          ],
-          postRun: [
-            function () {
-              try {
-                var uarray = self.Module.FS.readFile("output.pdf", { encoding: "binary" });
-                var blob = new Blob([uarray], { type: "application/octet-stream" });
-                var pdfDataURL = self.URL.createObjectURL(blob);
-                responseCallback({ pdfDataURL: pdfDataURL, operation: 'split' });
-                
-                // Cleanup filesystem
-                try {
-                  self.Module.FS.unlink("input.pdf");
-                  self.Module.FS.unlink("output.pdf");
-                } catch (cleanupError) {
-                  console.warn('Split cleanup warning:', cleanupError);
-                }
-              } catch (e) {
-                console.error('Error reading split output:', e);
-                responseCallback({ error: 'Failed to generate split file: ' + e.message });
-              }
-            },
-          ],
-          arguments: args,
-          print: function (text) { 
-            console.log('GS Split:', text); 
-            // Send terminal output when either terminal output or progress bar is enabled
-            if (showTerminalOutput || showProgressBar) {
-              self.postMessage({ type: 'progress', data: text });
-            }
-          },
-          printErr: function (text) { 
-            console.error('GS Split Error:', text);
-            if (text.includes('Error') || text.includes('Fatal')) {
-              responseCallback({ error: 'Ghostscript split error: ' + text });
-            }
-          },
-          totalDependencies: 0,
-          noExitRuntime: 1
-        };
-        
-        if (!self.Module) {
-          self.Module = Module;
-          loadScript();
-        } else {
-          self.Module["calledRun"] = false;
-          self.Module["postRun"] = Module.postRun;
-          self.Module["preRun"] = Module.preRun;
-          self.Module.callMain();
-        }
-      } catch (e) {
-        console.error('Error in split processing:', e);
-        responseCallback({ error: 'Split processing error: ' + e.message });
-      }
-    };
-    xhr.send();
-  } catch (e) {
-    console.error('Error in _GSSplitPDF:', e);
-    responseCallback({ error: 'Split initialization error: ' + e.message });
-  }
-}
-
-self.addEventListener('message', function({data: e}) {
-  console.log("message", e)
-  // e contains the message sent to the worker.
-  if (e.target !== 'wasm'){
+self.addEventListener('message', async ({ data }) => {
+  if (data.target !== 'wasm') {
     return;
   }
-  console.log('Message received from main script', e);
-  
-  try {
-    _GSPS2PDF(e, (result) => {
-      if (result.error) {
-        console.error('Worker error:', result.error);
-      }
-      // Send final result with proper structure for worker-init.js to handle
-      self.postMessage({ type: 'result', data: result });
-    });
-  } catch (error) {
-    console.error('Worker exception:', error);
-    self.postMessage({ type: 'result', data: { error: 'Worker exception: ' + error.message } });
-  }
-});
 
-console.log("Worker ready")
+  let result;
+  try {
+    result = await runGhostscript(data);
+  } catch (error) {
+    console.error('Ghostscript job failed:', error);
+    result = { error: error.message || String(error) };
+  }
+  self.postMessage({ type: 'result', data: result });
+});
