@@ -1,22 +1,54 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { PDFDocument } from "pdf-lib";
 import { _GSPS2PDF } from "./lib/worker-init.js";
 import { convertPdfToImages } from "./lib/pdfjs-to-images.js";
-import { isPDF, isFileTooLarge } from "./utils/fileUtils.js";
+import { isPDF, isFileTooLarge, uniqueFilenames } from "./utils/fileUtils.js";
 import { handleError } from "./utils/errorHandler.js";
-import RightButtonBar from './components/RightButtonBar.jsx';
+import { validatePageRange } from "./utils/pageRange.js";
+import { moveItems } from "./utils/pageOrder.js";
+import { useSortable } from "./hooks/useSortable.js";
+import { useTheme } from "./hooks/useTheme.js";
+import PdfQualitySettings from './components/PdfQualitySettings.jsx';
+import SettingToggle from './components/SettingToggle.jsx';
+import Dropzone, { DropOverlay } from './components/Dropzone.jsx';
+import { Logo, SettingsIcon, ShieldIcon } from './components/Icons.jsx';
 import JSZip from 'jszip';
 
-// PDF Settings presets
-const PDF_SETTINGS = {
-  '/screen': 'Smallest',
-  '/ebook': 'Small',
-  '/printer': 'Medium',
-  '/prepress': 'High'
+// Organize is code-split so it does not grow the main bundle.
+const OrganizePages = lazy(() =>
+  import("./components/OrganizePages.jsx").catch((err) => {
+    handleError(err, "Failed to load the Organize tool");
+    return {
+      default: () => (
+        <div className="card mb-8 text-center text-secondary">
+          The Organize tool could not be loaded. Check your connection and reload the page.
+        </div>
+      ),
+    };
+  })
+);
+
+const TABS = [
+  { id: "compress", label: "Compress" },
+  { id: "merge", label: "Merge" },
+  { id: "split", label: "Split" },
+  { id: "convert", label: "Convert" },
+  { id: "organize", label: "Organize" },
+];
+
+const TAB_DESCRIPTIONS = {
+  compress: "Reduce file size while maintaining quality.",
+  merge: "Combine multiple PDFs into one file.",
+  split: "Extract pages or split into separate files.",
+  convert: "Convert PDFs to and from other formats.",
+  organize: "Reorder, rotate, or remove pages.",
 };
 
-const DONE_IMAGES = ["/Done.webp", "/Done3.webp", "/done2.webp"];
+const formatFileSize = (bytes) => {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
 
 function loadPDFData(response, filename) {
   return new Promise((resolve, reject) => {
@@ -45,7 +77,6 @@ function loadPDFData(response, filename) {
 function App() {
   const [animationParent] = useAutoAnimate();
   const [isDragOver, setIsDragOver] = useState(false);
-  const [doneImage, setDoneImage] = useState(DONE_IMAGES[0]);
   const [activeTab, setActiveTab] = useState("compress");
   const [convertType, setConvertType] = useState("pdfToImg"); // 'pdfToImg' or 'imgToPdf'
   const [convertFormat, setConvertFormat] = useState("png"); // 'png' or 'jpeg'
@@ -60,11 +91,24 @@ function App() {
   const [errorMessage, setErrorMessage] = useState("");
   const [showTerminalOutput, setShowTerminalOutput] = useState(false);
   const [showProgressBar, setShowProgressBar] = useState(true);
+  const [showPrivacyPopup, setShowPrivacyPopup] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [darkMode, setDarkMode] = useTheme();
+  const [fileInputError, setFileInputError] = useState("");
   const [terminalData, setTerminalData] = useState("");
   const [progressInfo, setProgressInfo] = useState({ current: 0, total: 0, currentPage: 0 });
+  const acceptsMultiple = activeTab === 'compress' || activeTab === 'merge';
   const terminalRef = useRef(null);
-  const dragItem = useRef(null);
-  const dragOverItem = useRef(null);
+  const settingsButtonRef = useRef(null);
+  const settingsPanelRef = useRef(null);
+  const settingsCloseRef = useRef(null);
+  const tabButtonRefs = useRef({});
+  const privacyPopupRef = useRef(null);
+  const privacyTriggerRef = useRef(null);
+  const organizeDirtyRef = useRef(false);
+  const handleOrganizeDirty = useCallback((dirty) => {
+    organizeDirtyRef.current = dirty;
+  }, []);
 
   // Simplified advanced PDF settings
   const [advancedSettings, setAdvancedSettings] = useState({
@@ -82,6 +126,67 @@ function App() {
       terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
     }
   }, [terminalData]);
+
+  useEffect(() => {
+    if (!showPrivacyPopup) return;
+
+    const closeOnOutsideClick = (event) => {
+      if (
+        !privacyPopupRef.current?.contains(event.target) &&
+        !privacyTriggerRef.current?.contains(event.target)
+      ) {
+        setShowPrivacyPopup(false);
+      }
+    };
+    const closeOnEscape = (event) => {
+      if (event.key === "Escape") setShowPrivacyPopup(false);
+    };
+
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [showPrivacyPopup]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+
+    const panel = settingsPanelRef.current;
+    const focusableSelector = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const getFocusable = () => Array.from(panel.querySelectorAll(focusableSelector))
+      .filter((element) => element.getClientRects().length > 0);
+
+    settingsCloseRef.current?.focus();
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSettingsOpen(false);
+        return;
+      }
+
+      if (event.key !== "Tab") return;
+      const focusable = getFocusable();
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      settingsButtonRef.current?.focus();
+    };
+  }, [settingsOpen]);
 
   // Function to extract progress information from terminal output
   const parseProgressFromOutput = (output) => {
@@ -144,7 +249,6 @@ function App() {
         filename: `converted-${Date.now()}.pdf`,
         operation: 'convert'
       }]);
-      setDoneImage(DONE_IMAGES[Math.floor(Math.random() * DONE_IMAGES.length)]);
       setState("toBeDownloaded");
 
     } catch (error) {
@@ -197,7 +301,6 @@ function App() {
           }]);
         }
 
-        setDoneImage(DONE_IMAGES[Math.floor(Math.random() * DONE_IMAGES.length)]);
         setState("toBeDownloaded");
       } catch (error) {
         setState("error");
@@ -216,7 +319,7 @@ function App() {
         const results = [];
         for (let i = 0; i < inputFiles.length; i++) {
           const fileObj = inputFiles[i];
-          setProgressInfo({ current: i, total: inputFiles.length, currentPage: i + 1 });
+          setProgressInfo({ current: 0, total: 0, currentPage: 0, file: i + 1 });
 
           let dataObject = {
             operation: 'compress',
@@ -241,11 +344,13 @@ function App() {
             throw new Error(`File ${fileObj.filename} failed to compress: ${result.error}`);
           }
 
-          const { pdfURL } = await loadPDFData(result.pdfDataURL, fileObj.filename);
+          const { pdfURL, size } = await loadPDFData(result.pdfDataURL, fileObj.filename);
           results.push({
             url: pdfURL,
             filename: getOutputFilename(fileObj.filename, 'compress'),
             operation: 'compress',
+            originalSize: fileObj.file.size,
+            size,
             pdfURL
           });
         }
@@ -254,25 +359,31 @@ function App() {
           setDownloadLinks([{
             url: results[0].url,
             filename: results[0].filename,
-            operation: 'compress'
+            operation: 'compress',
+            originalSize: results[0].originalSize,
+            size: results[0].size
           }]);
         } else {
           const zip = new JSZip();
-          for (const res of results) {
+          const zipNames = uniqueFilenames(results.map(res => res.filename));
+          for (const [i, res] of results.entries()) {
             const blobResp = await fetch(res.url);
             const blobData = await blobResp.blob();
-            zip.file(res.filename, blobData);
+            zip.file(zipNames[i], blobData);
           }
           const zipBlob = await zip.generateAsync({ type: 'blob' });
           const zipURL = window.URL.createObjectURL(zipBlob);
+          results.forEach(res => window.URL.revokeObjectURL(res.url));
 
           setDownloadLinks([{
             url: zipURL,
             filename: `compressed-pdfs-${Date.now()}.zip`,
-            operation: 'compress'
+            operation: 'compress',
+            fileCount: results.length,
+            originalSize: results.reduce((sum, res) => sum + res.originalSize, 0),
+            size: results.reduce((sum, res) => sum + res.size, 0)
           }]);
         }
-        setDoneImage(DONE_IMAGES[Math.floor(Math.random() * DONE_IMAGES.length)]);
         setState("toBeDownloaded");
       } catch (error) {
         setState("error");
@@ -326,7 +437,6 @@ function App() {
         console.error("Processing failed:", result.error);
         setState("error");
         setErrorMessage(result.error);
-        setTerminalData(""); // Clear terminal output on error
         setProgressInfo({ current: 0, total: 0, currentPage: 0 }); // Reset progress on error
         return;
       }
@@ -338,15 +448,12 @@ function App() {
         filename: getOutputFilename(filename, operation),
         operation
       }]);
-      setDoneImage(DONE_IMAGES[Math.floor(Math.random() * DONE_IMAGES.length)]);
       setState("toBeDownloaded");
-      setTerminalData(""); // Clear terminal output when done
       setProgressInfo({ current: 0, total: 0, currentPage: 0 }); // Reset progress when done
 
     } catch (error) {
       setState("error");
       setErrorMessage(handleError(error, "Operation failed"));
-      setTerminalData(""); // Clear terminal output on error
       setProgressInfo({ current: 0, total: 0, currentPage: 0 }); // Reset progress on error
     }
   }
@@ -369,25 +476,36 @@ function App() {
     let selectedFiles = Array.from(event.target.files);
     if (selectedFiles.length === 0) return;
 
-    // Advanced Validation
+    const errors = [];
+    if (!acceptsMultiple && selectedFiles.length > 1) {
+      errors.push('Only one file can be selected for this tool.');
+      selectedFiles = selectedFiles.slice(0, 1);
+    }
+
     const validFiles = [];
+    const expectsImages = activeTab === 'convert' && convertType === 'imgToPdf';
     for (const file of selectedFiles) {
-      if (isFileTooLarge(file)) {
-        alert(`File ${file.name} is too large (max 200MB limit).`);
+      if (expectsImages ? !file.type.startsWith('image/') : file.type !== 'application/pdf') {
+        errors.push(expectsImages ? `${file.name} is not a supported image.` : `${file.name} is not a PDF.`);
         continue;
       }
 
-      // If claimed to be a PDF, check magic bytes strictly
+      if (isFileTooLarge(file)) {
+        errors.push(`${file.name} is too large (max 200MB).`);
+        continue;
+      }
+
       if (file.type === 'application/pdf') {
         const validPdf = await isPDF(file);
         if (!validPdf) {
-          alert(`File ${file.name} appears to be corrupted or not a valid PDF.`);
+          errors.push(`${file.name} is not a valid PDF.`);
           continue;
         }
       }
 
       validFiles.push(file);
     }
+    setFileInputError(errors.join(" "));
 
     if (validFiles.length === 0) {
       if (event.target) event.target.value = null; // reset input
@@ -400,13 +518,8 @@ function App() {
       file: file
     }));
 
-    // For merge, compress, and imgToPdf convert, allow multiple files
-    // For split and pdfToImg, replace existing files (single file only)
-    if (activeTab === 'merge' || activeTab === 'compress' || (activeTab === 'convert' && convertType === 'imgToPdf')) {
+    if (acceptsMultiple) {
       setFiles(prevFiles => [...prevFiles, ...fileObjects]);
-      if (activeTab === 'convert' && convertType === 'imgToPdf') {
-        setMaxPages(0); // Images don't have pages
-      }
     } else {
       // Clean up previous files
       files.forEach(file => {
@@ -439,6 +552,14 @@ function App() {
     event.target.value = null;
   };
 
+  const handleDrop = (event) => {
+    event.preventDefault();
+    setIsDragOver(false);
+    if (event.dataTransfer.files.length > 0) {
+      changeHandler({ target: { files: event.dataTransfer.files, value: "" } });
+    }
+  };
+
   const removeFile = (indexToRemove) => {
     setFiles(prevFiles => {
       const newFiles = prevFiles.filter((_, index) => index !== indexToRemove);
@@ -450,34 +571,8 @@ function App() {
     // Update state if no files left
     if (files.length === 1) {
       setState("init");
+      setFileInputError("");
     }
-  };
-
-  const handleDragStart = (e, position) => {
-    dragItem.current = position;
-  };
-
-  const handleDragEnter = (e, position) => {
-    dragOverItem.current = position;
-  };
-
-  const handleDragEnd = () => {
-    const fromIndex = dragItem.current;
-    const toIndex = dragOverItem.current;
-
-    if (fromIndex !== null && toIndex !== null && fromIndex !== toIndex) {
-      setFiles(prevFiles => {
-        const newFiles = [...prevFiles];
-        const draggedItemContent = newFiles[fromIndex];
-        newFiles.splice(fromIndex, 1);
-        newFiles.splice(toIndex, 0, draggedItemContent);
-        return newFiles;
-      });
-    }
-
-    // Reset refs safely after queueing the update
-    dragItem.current = null;
-    dragOverItem.current = null;
   };
 
   const moveFileUp = (index) => {
@@ -506,6 +601,7 @@ function App() {
     setFiles([]);
     setMaxPages(0);
     setState("init");
+    setFileInputError("");
   };
 
   const addMoreFiles = () => {
@@ -535,12 +631,9 @@ function App() {
     if (activeTab === 'split') {
       const startPage = parseInt(splitRange.startPage, 10);
       const endPage = parseInt(splitRange.endPage, 10);
-      if (isNaN(startPage) || isNaN(endPage) || startPage < 1 || endPage < startPage) {
-        alert('Please enter valid page numbers. End page must be greater than or equal to start page.');
-        return;
-      }
-      if (maxPages > 0 && (startPage > maxPages || endPage > maxPages)) {
-        alert(`Page numbers cannot exceed the total number of pages in the PDF (${maxPages}).`);
+      const rangeError = validatePageRange(startPage, endPage, maxPages);
+      if (rangeError) {
+        alert(rangeError);
         return;
       }
     }
@@ -577,16 +670,16 @@ function App() {
     setSplitRange({ startPage: "", endPage: "" });
     setMaxPages(0);
     setErrorMessage("");
+    setFileInputError("");
     setTerminalData(""); // Clear terminal output
     setProgressInfo({ current: 0, total: 0, currentPage: 0 }); // Reset progress
-    setUseAdvancedSettings(false);
-    setAdvancedSettings({
-      compatibilityLevel: "1.4",
-      colorImageSettings: {
-        downsample: true,
-        resolution: 300
-      }
-    });
+  };
+
+  const resetSettings = () => {
+    setShowProgressBar(true);
+    setShowTerminalOutput(false);
+    setUseCustomCommand(false);
+    setCustomCommand("");
   };
 
   const processAgain = () => {
@@ -606,210 +699,178 @@ function App() {
     if (activeTab === 'convert') {
       accept = convertType === 'imgToPdf' ? "image/*" : "application/pdf";
     }
-    const multiple = activeTab === 'merge' || activeTab === 'compress' || (activeTab === 'convert' && convertType === 'imgToPdf');
+    const multiple = acceptsMultiple;
 
     return (
-      <div className="space-y-6">
-        <input
-          type="file"
-          accept={accept}
-          multiple={multiple}
-          name="files"
-          onChange={changeHandler}
-          id="files"
-          className="hidden"
-        />
-        {files.length === 0 && (
-          <div className="text-center space-y-4">
-            <label
-              htmlFor="files"
-              className="btn-primary cursor-pointer text-lg px-8 py-4 rounded-xl inline-block"
-            >
-              Choose {activeTab === 'convert' ? (convertType === 'pdfToImg' ? 'PDF file' : 'Image files') : 'PDF file'} to {activeTab}
-            </label>
-          </div>
-        )}
-
-
-      </div>
+      <input
+        type="file"
+        accept={accept}
+        multiple={multiple}
+        name="files"
+        onChange={changeHandler}
+        id="files"
+        className="hidden"
+      />
     );
   };
 
   const isRearrangeable = activeTab === 'merge' || (activeTab === 'convert' && convertType === 'imgToPdf');
 
+  // Pointer-based reordering shared with the Organize tab (mouse, touch, pen).
+  const fileSortable = useSortable({
+    axis: 'vertical',
+    disabled: !isRearrangeable,
+    onDrop: (key, gap) => {
+      setFiles(prevFiles => {
+        const fromIndex = prevFiles.findIndex(file => file.url === key);
+        return fromIndex === -1 ? prevFiles : moveItems(prevFiles, [fromIndex], gap);
+      });
+    },
+    getGhostLabel: (key) => files.find(file => file.url === key)?.filename,
+  });
+  const setFileListRef = useCallback((el) => {
+    animationParent(el);
+    fileSortable.setContainer(el);
+  }, [animationParent, fileSortable.setContainer]);
+
+  const switchTab = (tab) => {
+    if (activeTab === tab) return true;
+    if (state === "loading") return false;
+    if ((files.length > 0 || state !== "init") &&
+      !window.confirm("Switching tools will clear your current files and changes. Continue?")) {
+      return false;
+    }
+    if (activeTab === 'organize' && organizeDirtyRef.current &&
+      !window.confirm('Leaving Organize will discard the loaded PDF and page changes. Continue?')) {
+      return false;
+    }
+    organizeDirtyRef.current = false;
+    setActiveTab(tab);
+    resetForm();
+    return true;
+  };
+
+  const handleTabKeyDown = (event, index) => {
+    const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    if (!offset) return;
+    event.preventDefault();
+    const nextIndex = (index + offset + TABS.length) % TABS.length;
+    const nextTab = TABS[nextIndex];
+    if (switchTab(nextTab.id)) tabButtonRefs.current[nextTab.id]?.focus();
+  };
+
+  const settingsChanged =
+    !showProgressBar ||
+    showTerminalOutput ||
+    useCustomCommand ||
+    customCommand !== "";
+
   return (
-    <div className="min-h-screen bg-fixed transition-colors duration-300 bg-gradient-to-br from-gray-50 via-gray-200 to-gray-50 dark:from-gray-800 dark:via-gray-900 dark:to-gray-800">
-      {/* Responsive Navbar Header */}
-      <header className="w-full bg-white dark:bg-gray-900 shadow-soft border-b border-muted-200 dark:border-gray-800">
-        <nav className="container mx-auto max-w-4xl px-4 py-4 flex flex-row items-center justify-between">
-          {/* Left: Page Title */}
-          <div className="flex items-center gap-4 h-full">
-            <div className="flex shrink-0 p-1.5 rounded-2xl shadow-sm border border-muted-200 dark:border-gray-700 transition-transform duration-300 hover:scale-105 bg-white dark:bg-gray-800">
-              <img
-                src="/apple-touch-icon.png"
-                alt="Site Logo"
-                className="w-8 h-8 md:w-10 md:h-10 rounded-xl"
-              />
-            </div>
+    <div className="app-shell min-h-screen">
+      <header className="w-full border-b border-line bg-[var(--header)]">
+        <nav className="mx-auto flex w-full items-center justify-between gap-3 px-4 py-2.5 sm:px-6 lg:px-8">
+          <div className="flex items-center gap-2.5">
+            <Logo />
             <div className="flex flex-col justify-center leading-tight">
-              <h1 className="text-2xl md:text-[28px] font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-gray-900 to-gray-600 dark:from-white dark:to-gray-300 tracking-tight pb-0.5">
+              <h1 className="whitespace-nowrap text-xl font-bold tracking-[-0.025em] text-ink">
                 PDF Pal
               </h1>
-              <p className="text-xs md:text-[13px] font-semibold text-muted-500 dark:text-muted-400 tracking-wide uppercase mt-0.5">
-                <span className="hover:text-muted-700 dark:hover:text-muted-200 hover:underline cursor-pointer transition-colors">Gokul.it.com</span>
-              </p>
             </div>
           </div>
-          {/* Right: Buttons */}
-          <div className="flex items-center h-full">
-            <RightButtonBar />
-            {/* Add more right-side buttons here if needed */}
+          <div className="flex items-center gap-3 sm:gap-4">
+            <a href="https://gokul.it.com" target="_blank" rel="noopener noreferrer" className="text-link">
+              Gokul.it.com
+            </a>
+            <button
+              ref={settingsButtonRef}
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Settings"
+              title="Settings"
+              aria-haspopup="dialog"
+              className="icon-btn"
+            >
+              <SettingsIcon />
+              {settingsChanged && <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-ink" aria-hidden="true" />}
+            </button>
           </div>
         </nav>
       </header>
-      <div className="container mx-auto max-w-4xl px-4 py-8">
-        {/* Info below navbar */}
-        <div className="text-center mb-12 space-y-3">
-          <h2 className="text-xl md:text-2xl font-bold text-gray-500 dark:text-white max-w-2xl mx-auto tracking-tight">
-            The four essentials. Zero nonsense.
+      <main className="w-full py-8">
+        <section className="mx-auto w-full max-w-[1800px] px-4 text-center sm:px-6 lg:px-8">
+          <div className="mb-10 space-y-3">
+          <h2 className="mx-auto max-w-2xl text-xl font-semibold tracking-tight text-ink md:text-2xl">
+            Just the five essentials.
           </h2>
-          <p className="text-sm md:text-base text-muted-500 dark:text-muted-400 max-w-2xl mx-auto">
-            Built for PDFs. Designed for you.
+          <p className="mx-auto max-w-2xl text-sm text-secondary md:text-base">
+            Runs locally. Your files never leave your device.
           </p>
-        </div>
-
-        {/* Tabs */}
-        <div className="flex justify-center mb-8">
-          <div className="bg-muted-100 dark:bg-gray-800 p-1 rounded-2xl shadow-soft border border-muted-200 dark:border-gray-700">
-            <button
-              className={`px-6 py-3 rounded-xl font-medium transition-all duration-200 ${activeTab === 'compress'
-                ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-soft'
-                : 'text-muted-600 dark:text-muted-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              onClick={() => {
-                if (activeTab !== 'compress') {
-                  setActiveTab('compress');
-                  resetForm();
-                }
-              }}
-            >
-              Compress
-            </button>
-            <button
-              className={`px-6 py-3 rounded-xl font-medium transition-all duration-200 ${activeTab === 'merge'
-                ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-soft'
-                : 'text-muted-600 dark:text-muted-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              onClick={() => {
-                if (activeTab !== 'merge') {
-                  setActiveTab('merge');
-                  resetForm();
-                }
-              }}
-            >
-              Merge
-            </button>
-            <button
-              className={`px-6 py-3 rounded-xl font-medium transition-all duration-200 ${activeTab === 'split'
-                ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-soft'
-                : 'text-muted-600 dark:text-muted-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              onClick={() => {
-                if (activeTab !== 'split') {
-                  setActiveTab('split');
-                  resetForm();
-                }
-              }}
-            >
-              Split
-            </button>
-            <button
-              className={`px-6 py-3 rounded-xl font-medium transition-all duration-200 ${activeTab === 'convert'
-                ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-soft'
-                : 'text-muted-600 dark:text-muted-400 hover:text-gray-900 dark:hover:text-white'
-                }`}
-              onClick={() => {
-                if (activeTab !== 'convert') {
-                  setActiveTab('convert');
-                  resetForm();
-                }
-              }}
-            >
-              Convert
-            </button>
           </div>
-        </div>
+          <div className="mb-3 flex justify-center">
+            <div role="tablist" aria-label="PDF tools" className="segmented">
+              {TABS.map((tab, index) => (
+              <button
+                key={tab.id}
+                ref={(element) => { tabButtonRefs.current[tab.id] = element; }}
+                id={`tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                aria-controls="tool-workspace"
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                disabled={state === "loading"}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                onClick={() => switchTab(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+            </div>
+          </div>
+          <p className="mb-8 text-sm text-secondary" aria-live="polite">
+            <span key={activeTab} className="fade-in inline-block">{TAB_DESCRIPTIONS[activeTab]}</span>
+          </p>
+        </section>
+
+        <div className="pdf-workspace" data-tool={activeTab} id="tool-workspace" role="tabpanel" aria-labelledby={`tab-${activeTab}`}>
+
+        {activeTab === 'organize' && (
+          <Suspense
+            fallback={
+              <div className="card mb-8 text-center text-sm text-secondary">Loading Organize...</div>
+            }
+          >
+            <OrganizePages
+              showTerminalOutput={showTerminalOutput}
+              showProgressBar={showProgressBar}
+              onDirtyChange={handleOrganizeDirty}
+            />
+          </Suspense>
+        )}
 
         {/* Tab Content */}
+        {activeTab !== 'organize' && state !== "loading" && state !== "toBeDownloaded" && state !== "error" && (
         <div
-          className={`card mb-8 relative transition-all duration-300 ${isDragOver ? 'ring-4 ring-primary-500 scale-[1.02] shadow-2xl' : ''}`}
+          className="card relative mb-6 mx-auto w-full"
+          onDragEnter={(e) => {
+            e.preventDefault();
+            if (e.dataTransfer.types?.includes('Files')) setIsDragOver(true);
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             if (e.dataTransfer.types && e.dataTransfer.types.includes('Files')) {
               setIsDragOver(true);
             }
           }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setIsDragOver(false);
+          }}
+          onDrop={handleDrop}
         >
-          {isDragOver && (
-            <div
-              className="absolute inset-0 z-50 flex items-center justify-center bg-white/90 dark:bg-gray-900/90 backdrop-blur-sm rounded-[32px] border-4 border-dashed border-primary-500"
-              onDragLeave={(e) => { e.preventDefault(); setIsDragOver(false); }}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragOver(false);
-                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                  let droppedFiles = Array.from(e.dataTransfer.files);
-
-                  if (activeTab === 'compress' || activeTab === 'merge' || activeTab === 'split' || (activeTab === 'convert' && convertType === 'pdfToImg')) {
-                    const validFiles = droppedFiles.filter(file => file.type === 'application/pdf');
-                    if (validFiles.length !== droppedFiles.length) {
-                      alert('Only PDF files are accepted for this operation.');
-                    }
-                    droppedFiles = validFiles;
-                  } else if (activeTab === 'convert' && convertType === 'imgToPdf') {
-                    const validFiles = droppedFiles.filter(file => file.type.startsWith('image/'));
-                    if (validFiles.length !== droppedFiles.length) {
-                      alert('Only image files are accepted for this operation.');
-                    }
-                    droppedFiles = validFiles;
-                  }
-
-                  if (droppedFiles.length > 0) {
-                    changeHandler({ target: { files: droppedFiles } });
-                  }
-                }
-              }}
-              onDragOver={(e) => e.preventDefault()}
-            >
-              <div className="text-center">
-                <svg className="w-8 h-8 mx-auto mb-2 text-primary-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" /></svg>
-                <span className="text-2xl font-medium text-gray-500 dark:text-white pb-2 block">Drop your files here</span>
-              </div>
-            </div>
-          )}
-          {activeTab === 'compress' && (
-            <div className="text-center">
-              <h3 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">Compress PDF</h3>
-              <p className="text-muted-600 dark:text-muted-300">Reduce PDF file size while maintaining quality.</p>
-            </div>
-          )}
-          {activeTab === 'merge' && (
-            <div className="text-center">
-              <h3 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">Merge PDFs</h3>
-              <p className="text-muted-600 dark:text-muted-300">Combine multiple PDF files into a single document.</p>
-            </div>
-          )}
-          {activeTab === 'split' && (
-            <div className="text-center">
-              <h3 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">Split PDF</h3>
-              <p className="text-muted-600 dark:text-muted-300">Extract specific page ranges from a PDF document.</p>
-            </div>
-          )}
+          {isDragOver && <DropOverlay>Drop your files here</DropOverlay>}
           {activeTab === 'convert' && (
-            <div className="text-center">
-              <h3 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">Convert PDF ↳to↰ Images</h3>
-              <p className="text-muted-600 dark:text-muted-300">Convert PDFs into Images or Combine\Convert Images into a PDF.</p>
-              <div className="flex justify-center mt-8 px-4">
+            <div className="mb-5">
+              <div className="flex justify-center px-4">
                 <div className="grid grid-cols-2 gap-4 w-full max-w-[500px]">
                   <button
                     type="button"
@@ -820,24 +881,14 @@ function App() {
                         clearAllFiles();
                       }
                     }}
-                    className={`
-                      relative overflow-hidden group flex flex-col items-center justify-center gap-1 p-4 rounded-2xl border-2 transition-all duration-300
-                      ${convertType === 'pdfToImg'
-                        ? 'bg-gradient-to-br from-blue-50 to-indigo-50 dark:from-blue-900/40 dark:to-indigo-900/40 border-blue-500 shadow-xl shadow-blue-500/20 scale-[1.02]'
-                        : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 hover:shadow-md'}
-                    `}
+                    aria-pressed={convertType === 'pdfToImg'}
+                    className="choice"
                   >
-                    <div className={`p-4 rounded-2xl transition-all duration-300 ${convertType === 'pdfToImg' ? 'bg-blue-500 text-white shadow-lg shadow-blue-500/40' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 group-hover:bg-gray-200 dark:group-hover:bg-gray-600'}`}>
-                      <svg xmlns="http://www.w3.org/2000/svg" className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
                         <path strokeLinecap="round" strokeLinejoin="round" d="M12 11v6m0 0l-3-3m3 3l3-3" />
                       </svg>
-                    </div>
-                    <div className="flex flex-col items-center">
-                      <span className={`text-lg font-extrabold tracking-wide ${convertType === 'pdfToImg' ? 'text-blue-700 dark:text-blue-300' : 'text-gray-700 dark:text-gray-300'}`}>
-                        PDF to Image
-                      </span>
-                    </div>
+                    <span>PDF to Image</span>
                   </button>
 
                   <button
@@ -849,38 +900,47 @@ function App() {
                         clearAllFiles();
                       }
                     }}
-                    className={`
-                      relative overflow-hidden group flex flex-col items-center justify-center gap-1 p-4 rounded-2xl border-2 transition-all duration-300
-                      ${convertType === 'imgToPdf'
-                        ? 'bg-gradient-to-br from-indigo-50 to-purple-50 dark:from-purple-900/40 dark:to-indigo-900/40 border-purple-500 shadow-xl shadow-purple-500/20 scale-[1.02]'
-                        : 'bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 hover:shadow-md'}
-                    `}
+                    aria-pressed={convertType === 'imgToPdf'}
+                    className="choice"
                   >
-                    <div className={`p-4 rounded-2xl transition-all duration-300 ${convertType === 'imgToPdf' ? 'bg-purple-500 text-white shadow-lg shadow-purple-500/40' : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400 group-hover:bg-gray-200 dark:group-hover:bg-gray-600'}`}>
-                      <svg xmlns="http://www.w3.org/2000/svg" className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.75}>
                         <path strokeLinecap="round" strokeLinejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
                       </svg>
-                    </div>
-                    <div className="flex flex-col items-center">
-                      <span className={`text-lg font-extrabold tracking-wide ${convertType === 'imgToPdf' ? 'text-purple-700 dark:text-purple-300' : 'text-gray-700 dark:text-gray-300'}`}>
-                        Images to PDF
-                      </span>
-                    </div>
+                    <span>Images to PDF</span>
                   </button>
                 </div>
               </div>
             </div>
           )}
 
+          <Dropzone
+            title={acceptsMultiple
+              ? 'Drop PDFs here or click to browse'
+              : activeTab === 'convert' && convertType === 'imgToPdf'
+                ? 'Drop images here or click to browse'
+                : 'Drop PDF here or click to browse'}
+            hint={activeTab === 'convert' && convertType === 'imgToPdf' ? 'Image files only' : 'PDF only · Up to 200 MB per file'}
+            label={acceptsMultiple
+              ? `Browse for PDF files to ${activeTab}`
+              : activeTab === 'convert' && convertType === 'imgToPdf'
+                ? 'Browse for an image file'
+                : 'Browse for a PDF file'}
+            error={fileInputError}
+            onBrowse={() => {
+              setFileInputError("");
+              document.getElementById('files')?.click();
+            }}
+          />
+
           {files.length > 0 && (
-            <div className="mt-6 pt-6 border-t border-muted-200 dark:border-gray-700">
+            <div className="mt-6 pt-6 border-t border-line">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between mb-4 gap-4">
-                <span className="text-lg font-bold text-muted-600 dark:text-muted-400">
+                <span className="text-base font-semibold text-ink">
                   {files.length} file{files.length > 1 ? 's' : ''} selected
                 </span>
                 <button
                   type="button"
-                  className="btn-danger text-sm px-4 py-2 rounded-xl"
+                  className="btn btn-danger btn-sm self-start sm:self-auto"
                   onClick={clearAllFiles}
                   title="Clear all files"
                 >
@@ -888,54 +948,55 @@ function App() {
                 </button>
               </div>
 
-              <div ref={animationParent} className="space-y-3">
+              <div ref={setFileListRef} className="space-y-3">
                 {files.map((file, index) => (
                   <div
                     key={file.url}
-                    draggable={isRearrangeable}
-                    onDragStart={(e) => isRearrangeable && handleDragStart(e, index)}
-                    onDragEnter={(e) => isRearrangeable && handleDragEnter(e, index)}
-                    onDragEnd={isRearrangeable ? handleDragEnd : undefined}
-                    onDragOver={(e) => e.preventDefault()}
-                    className={`flex items-center justify-between p-4 bg-muted-50 dark:bg-gray-700 border border-muted-200 dark:border-gray-600 rounded-xl ${isRearrangeable ? 'cursor-grab active:cursor-grabbing hover:border-primary-400 dark:hover:border-primary-500 hover:shadow-md transition-all' : ''}`}
+                    data-sort-key={isRearrangeable ? file.url : undefined}
+                    className={`flex items-center justify-between p-4 bg-surface-subtle border border-line rounded-[var(--radius)] ${isRearrangeable ? 'cursor-grab active:cursor-grabbing select-none hover:border-line-strong transition-colors' : ''} ${fileSortable.draggingKey === file.url ? 'opacity-40' : ''}`}
+                    style={isRearrangeable ? { touchAction: 'manipulation', WebkitTouchCallout: 'none' } : undefined}
                   >
                     <div className="flex-1 min-w-0 flex items-center gap-3">
                       {isRearrangeable && (
-                        <div className="text-muted-400 shrink-0">
+                        <div className="text-secondary shrink-0">
                           <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 8h16M4 16h16" /></svg>
                         </div>
                       )}
-                      <p className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                        {file.filename}
-                      </p>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-ink">{file.filename}</p>
+                        <p className="text-xs text-secondary">{formatFileSize(file.file.size)}</p>
+                      </div>
                     </div>
                     {isRearrangeable && files.length > 1 && (
-                      <div className="flex flex-col items-center gap-1 ml-3 px-2 border-l border-muted-200 dark:border-gray-600">
+                      <div className="flex flex-col items-center gap-1 ml-3 px-2 border-l border-line">
                         <button
                           type="button"
                           disabled={index === 0}
-                          className="p-1 px-2 text-muted-400 hover:text-primary-600 hover:bg-primary-50 dark:hover:bg-primary-900/30 rounded disabled:opacity-30 disabled:hover:text-transparent disabled:hover:bg-transparent transition-all"
+                          className="px-2 py-1 text-secondary transition-colors enabled:hover:bg-surface-hover enabled:hover:text-ink disabled:opacity-30"
                           onClick={() => moveFileUp(index)}
                           title="Move file up"
+                          aria-label={`Move ${file.filename} up`}
                         >
-                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 15l7-7 7 7" /></svg>
+                          <svg aria-hidden="true" className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 15l7-7 7 7" /></svg>
                         </button>
                         <button
                           type="button"
                           disabled={index === files.length - 1}
-                          className="p-1 px-2 text-muted-400 hover:text-primary-600 hover:bg-primary-50 dark:hover:bg-primary-900/30 rounded disabled:opacity-30 disabled:hover:text-transparent disabled:hover:bg-transparent transition-all"
+                          className="px-2 py-1 text-secondary transition-colors enabled:hover:bg-surface-hover enabled:hover:text-ink disabled:opacity-30"
                           onClick={() => moveFileDown(index)}
                           title="Move file down"
+                          aria-label={`Move ${file.filename} down`}
                         >
-                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M19 9l-7 7-7-7" /></svg>
+                          <svg aria-hidden="true" className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
                         </button>
                       </div>
                     )}
                     <button
                       type="button"
-                      className="ml-4 p-2 text-muted-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 rounded-xl transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-red-500/50"
+                      className="ml-4 p-2 text-secondary transition-colors hover:bg-danger-surface hover:text-danger"
                       onClick={() => removeFile(index)}
                       title="Remove file"
+                      aria-label={`Remove ${file.filename}`}
                     >
                       <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
@@ -944,10 +1005,10 @@ function App() {
                   </div>
                 ))}
 
-                {(activeTab === 'merge' || activeTab === 'compress' || (activeTab === 'convert' && convertType === 'imgToPdf')) && (
+                {acceptsMultiple && (
                   <button
                     type="button"
-                    className="w-full flex items-center justify-center gap-2 p-4 border-2 border-dashed border-muted-300 dark:border-gray-600 rounded-xl text-muted-600 dark:text-muted-400 hover:border-muted-400 dark:hover:border-gray-500 hover:text-muted-700 dark:hover:text-muted-300 transition-colors"
+                    className="w-full flex items-center justify-center gap-2 p-4 border-2 border-dashed border-line-strong text-sm font-medium text-secondary transition-colors hover:border-secondary hover:bg-surface-hover hover:text-ink"
                     onClick={addMoreFiles}
                   >
                     <span className="text-xl font-bold">+</span>
@@ -956,12 +1017,13 @@ function App() {
                 )}
 
                 {activeTab === 'convert' && convertType === 'pdfToImg' && (
-                  <div className="pt-4 mt-2 border-t border-muted-200 dark:border-gray-700">
+                  <div className="pt-4 mt-2 border-t border-line">
                     <div className="space-y-3">
-                      <label className="block text-sm font-medium text-gray-900 dark:text-white">
+                      <label htmlFor="convert-format" className="block text-sm font-medium text-ink">
                         Output Format:
                       </label>
                       <select
+                        id="convert-format"
                         value={convertFormat}
                         onChange={(e) => setConvertFormat(e.target.value)}
                         className="input"
@@ -973,32 +1035,13 @@ function App() {
                   </div>
                 )}
 
-                {activeTab === 'compress' && (
-                  <div className="pt-4 mt-2 border-t border-muted-200 dark:border-gray-700">
-                    <div className="space-y-3">
-                      <label className="block text-sm font-medium text-gray-900 dark:text-white">
-                        PDF Quality Setting:
-                      </label>
-                      <select
-                        value={pdfSetting}
-                        onChange={(e) => setPdfSetting(e.target.value)}
-                        className="input"
-                      >
-                        {Object.entries(PDF_SETTINGS).map(([value, label]) => (
-                          <option key={value} value={value}>{label}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                )}
-
                 {activeTab === 'split' && (
-                  <div className="pt-4 mt-2 border-t border-muted-200 dark:border-gray-700">
+                  <div className="pt-4 mt-2 border-t border-line">
                     <div className="space-y-3">
-                      <label className="block text-sm font-medium text-gray-900 dark:text-white flex justify-between items-center">
+                      <label className="block text-sm font-medium text-ink flex justify-between items-center">
                         <span>Page Range:</span>
                         {maxPages > 0 && (
-                          <span className="text-xs text-muted-500 dark:text-muted-400 bg-muted-100 dark:bg-gray-800 px-2 py-1 rounded-md">
+                          <span className="text-xs text-secondary bg-surface-hover px-2 py-1 rounded-md">
                             Max Pages: {maxPages}
                           </span>
                         )}
@@ -1007,41 +1050,57 @@ function App() {
                         <input
                           type="number"
                           placeholder="Start page"
+                          aria-label="Start page"
                           value={splitRange.startPage}
                           onChange={(e) => setSplitRange(prev => ({ ...prev, startPage: e.target.value }))}
                           min="1"
                           max={maxPages > 0 ? maxPages : undefined}
-                          className="input flex-1"
+                          className="input min-w-0 flex-1"
                         />
-                        <span className="text-muted-600 dark:text-muted-400 font-medium">to</span>
+                        <span className="text-secondary font-medium">to</span>
                         <input
                           type="number"
                           placeholder="End page"
+                          aria-label="End page"
                           value={splitRange.endPage}
                           onChange={(e) => setSplitRange(prev => ({ ...prev, endPage: e.target.value }))}
                           min="1"
                           max={maxPages > 0 ? maxPages : undefined}
-                          className="input flex-1"
+                          className="input min-w-0 flex-1"
                         />
                       </div>
                     </div>
                   </div>
                 )}
+
+                {activeTab !== 'convert' && (
+                  <PdfQualitySettings
+                    showPreset={activeTab === 'compress'}
+                    preset={pdfSetting}
+                    onPresetChange={setPdfSetting}
+                    advancedEnabled={useAdvancedSettings}
+                    onAdvancedEnabledChange={setUseAdvancedSettings}
+                    advanced={advancedSettings}
+                    onAdvancedChange={setAdvancedSettings}
+                    overridden={useCustomCommand}
+                  />
+                )}
               </div>
             </div>
           )}
         </div>
+        )}
 
-        {state !== "loading" && state !== "toBeDownloaded" && state !== "error" && (
+        {activeTab !== 'organize' && state !== "loading" && state !== "toBeDownloaded" && state !== "error" && (
           <form onSubmit={onSubmit} className="space-y-8">
             {renderFileInput()}
             {state === "selected" && (
               <div className="text-center">
                 <button
                   type="submit"
-                  className="btn-primary text-lg px-8 py-4 rounded-xl"
+                  className="btn btn-primary px-8 py-4 text-base"
                 >
-                  {activeTab === 'convert' ? (convertType === 'pdfToImg' ? 'Extract Images' : 'Create PDF') : `${activeTab.charAt(0).toUpperCase() + activeTab.slice(1)} PDF${activeTab === 'merge' ? 's' : ''}`}
+                  {activeTab === 'convert' ? (convertType === 'pdfToImg' ? 'Extract Images' : 'Create PDF') : `${activeTab.charAt(0).toUpperCase() + activeTab.slice(1)} PDF${files.length > 1 || activeTab === 'merge' ? 's' : ''}`}
                 </button>
               </div>
             )}
@@ -1050,19 +1109,21 @@ function App() {
 
         {state === "loading" && (
           <div className="card text-center space-y-4">
-            <div className="text-2xl mb-4 animate-spin-slow">⏳</div>
-            <p className="text-lg font-medium text-gray-900 dark:text-white">
-              Processing your PDF{activeTab === 'merge' ? 's' : ''}...
+            <div className="spinner mx-auto mb-4" role="status" aria-label="Processing" />
+            <p className="text-lg font-medium text-ink">
+              {activeTab === 'compress' && files.length > 1
+                ? `Compressing file ${progressInfo.file ?? files.length} of ${files.length}...`
+                : `Processing your PDF${activeTab === 'merge' ? 's' : ''}...`}
             </p>
 
             {/* Progress Bar */}
             {showProgressBar && (progressInfo.total > 0 || progressInfo.currentPage > 0) && (
-              <div className="bg-muted-50 dark:bg-gray-700 border border-muted-200 dark:border-gray-600 rounded-xl p-4 mt-4">
+              <div className="bg-surface-subtle border border-line rounded-[var(--radius)] p-4 mt-4">
                 <div className="flex items-center justify-between mb-3">
-                  <h4 className="text-sm font-semibold text-gray-900 dark:text-white">
+                  <h4 className="text-sm font-semibold text-ink">
                     Processing Progress
                   </h4>
-                  <span className="text-sm text-muted-600 dark:text-muted-400">
+                  <span className="text-sm text-secondary">
                     {progressInfo.total > 0
                       ? `Page ${progressInfo.currentPage} of ${progressInfo.total}`
                       : `Page ${progressInfo.currentPage}`
@@ -1071,20 +1132,24 @@ function App() {
                 </div>
                 {progressInfo.total > 0 ? (
                   <>
-                    <div className="w-full bg-gray-200 dark:bg-gray-600 rounded-full h-3 mb-2">
-                      <div
-                        className="bg-primary-600 h-3 rounded-full transition-all duration-300 ease-out"
-                        style={{ width: `${(progressInfo.current / progressInfo.total) * 100}%` }}
-                      ></div>
-                    </div>
-                    <div className="flex justify-between text-xs text-muted-600 dark:text-muted-400">
+                    <div
+                className="progress-track mb-2"
+                role="progressbar"
+                aria-label="Processing progress"
+                aria-valuemin={0}
+                aria-valuemax={progressInfo.total}
+                aria-valuenow={progressInfo.current}
+              >
+                <div className="progress-bar" style={{ width: `${(progressInfo.current / progressInfo.total) * 100}%` }} />
+              </div>
+                    <div className="flex justify-between text-xs text-secondary">
                       <span>{Math.round((progressInfo.current / progressInfo.total) * 100)}% Complete</span>
                       <span>{progressInfo.current}/{progressInfo.total} pages</span>
                     </div>
                   </>
                 ) : (
                   <div className="flex items-center justify-center py-2">
-                    <div className="animate-pulse text-sm text-muted-600 dark:text-muted-400">
+                    <div className="animate-pulse text-sm text-secondary">
                       Processing page {progressInfo.currentPage}...
                     </div>
                   </div>
@@ -1092,300 +1157,246 @@ function App() {
               </div>
             )}
 
-            {/* Terminal Output Display */}
-            {showTerminalOutput && (
-              <div className="bg-muted-50 dark:bg-gray-700 border border-muted-200 dark:border-gray-600 rounded-xl p-4 mt-4">
-                <div className="flex items-center justify-between mb-3">
-                  <h4 className="text-sm font-semibold text-gray-900 dark:text-white">
-                    Terminal Output
-                  </h4>
-                  <span className="text-xs text-muted-600 dark:text-muted-400">
-                    Live Output
-                  </span>
-                </div>
-                <div ref={terminalRef} className="bg-black dark:bg-gray-900 rounded-lg p-3 max-h-32 overflow-y-auto">
-                  <pre className="text-xs text-green-400 font-mono whitespace-pre-wrap break-words">
-                    {terminalData || 'Initializing...'}
-                  </pre>
-                </div>
-              </div>
-            )}
           </div>
         )}
 
         {state === "error" && (
-          <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-2xl p-6 text-center">
-            <div className="text-red-600 dark:text-red-400 mb-4">
+          <div className="rounded-[var(--radius-lg)] border border-danger-line bg-danger-surface p-6 text-center">
+            <div className="mb-4 text-danger">
               <p className="text-lg font-semibold mb-2">An error occurred while processing your PDF:</p>
-              <div className="bg-white dark:bg-gray-800 border border-red-200 dark:border-red-700 rounded-xl p-4 text-left">
-                <pre className="text-sm text-red-700 dark:text-red-300 whitespace-pre-wrap break-words font-mono">
+              <div className="rounded-[var(--radius)] border border-danger-line bg-surface p-4 text-left">
+                <pre className="text-sm text-danger whitespace-pre-wrap break-words font-mono">
                   {errorMessage}
                 </pre>
               </div>
             </div>
-            <button onClick={resetForm} className="btn-danger">
+            <button onClick={resetForm} className="btn btn-danger">
               Try Again
             </button>
           </div>
         )}
 
         {state === "toBeDownloaded" && (
-          <div className="card text-center py-12 px-4 shadow-xl border border-green-100 dark:border-green-900/30 bg-gradient-to-b from-white to-green-50/50 dark:from-gray-800 dark:to-gray-800/80 animate-fade-up">
-            {activeTab === 'convert' && convertType === 'pdfToImg' ? (
-              <div className="mx-auto flex items-center justify-center w-24 h-24 sm:w-32 sm:h-32 rounded-full bg-green-100 dark:bg-green-900/40 mb-6 border border-green-200 dark:border-green-800 drop-shadow-md">
-                <svg className="w-12 h-12 sm:w-16 sm:h-16 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3.5" d="M5 13l4 4L19 7" /></svg>
-              </div>
-            ) : (
-              <img
-                src={doneImage}
-                alt="Done"
-                className="mx-auto w-32 h-32 sm:w-40 sm:h-40 object-contain mb-2 drop-shadow-xl"
-              />
-            )}
-            <h3 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
-              Done! Your {activeTab === 'convert' && convertType === 'pdfToImg' ? 'Images are' : 'PDF is'} ready
-            </h3>
-            <p className="text-muted-600 dark:text-muted-300 mb-8 max-w-md mx-auto">
-              Click the button below to download {activeTab === 'convert' && convertType === 'pdfToImg' ? 'them' : 'it'}.
+          <div className="card fade-in mx-auto w-full max-w-2xl text-center">
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full border border-line-strong text-ink">
+              <svg aria-hidden="true" className="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="m5 12 4 4L19 6" />
+              </svg>
+            </div>
+            <h3 className="mb-2 text-xl font-semibold text-ink">{downloadLinks[0]?.fileCount > 1 ? 'Your files are ready' : 'Your file is ready'}</h3>
+            <p className="mb-6 text-sm text-secondary">
+              {activeTab === 'compress'
+                ? downloadLinks.length === 1 && downloadLinks[0].originalSize != null
+                  ? `${downloadLinks[0].fileCount > 1 ? `${downloadLinks[0].fileCount} files · ` : ''}${formatFileSize(downloadLinks[0].originalSize)} → ${formatFileSize(downloadLinks[0].size)} · ${downloadLinks[0].size < downloadLinks[0].originalSize ? `${Math.round((1 - downloadLinks[0].size / downloadLinks[0].originalSize) * 100)}% saved` : 'No reduction possible'}`
+                  : 'Your compressed files are ready to download.'
+                : activeTab === 'merge'
+                  ? 'Your PDFs are combined in one file.'
+                  : activeTab === 'split'
+                    ? 'Your selected pages are ready to download.'
+                    : activeTab === 'organize'
+                      ? 'Your pages are arranged in a new PDF.'
+                      : 'Your converted file is ready to download.'}
             </p>
 
-            <div className="flex flex-col items-center justify-center mb-10 space-y-4">
+            <div className="mb-6 flex flex-col items-center justify-center gap-3">
               {downloadLinks.map((link, i) => (
                 <a key={i} href={link.url} download={link.filename}
-                  className="flex items-center justify-center gap-3 w-full sm:w-auto px-8 py-4 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-xl transition-all duration-200 shadow-md hover:shadow-lg hover:-translate-y-1">
-                  <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  className="btn btn-success w-full px-6 py-3 text-base sm:w-auto">
+                  <svg aria-hidden="true" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
                     <polyline points="7 10 12 15 17 10" />
                     <line x1="12" y1="15" x2="12" y2="3" />
                   </svg>
-                  <span>Download {link.filename}</span>
+                  <span>{link.fileCount > 1 ? 'Download ZIP' : 'Download'}</span>
                 </a>
               ))}
             </div>
 
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-4 border-t border-muted-200 dark:border-gray-700 pt-8">
+            <div className="flex flex-col items-center justify-center gap-3 border-t border-line pt-5 sm:flex-row">
               <button
                 onClick={processAgain}
-                className="w-full sm:w-auto px-6 py-3 font-medium text-gray-700 dark:text-gray-300 bg-muted-100 dark:bg-gray-700 hover:bg-muted-200 dark:hover:bg-gray-600 rounded-xl transition-colors duration-200"
+                className="btn btn-ghost w-full sm:w-auto"
               >
-                Edit Input
+                Edit input
               </button>
               <button
                 onClick={resetForm}
-                className="w-full sm:w-auto px-6 py-3 font-medium text-white bg-primary-600 hover:bg-primary-700 rounded-xl transition-colors duration-200 shadow-sm"
+                className="btn btn-secondary w-full sm:w-auto"
               >
-                New Input
+                Start over
               </button>
             </div>
           </div>
         )}
 
-        {/* Info & Features Section */}
-        <div className="card mt-12">
-          <div className="mb-8">
-            <h4 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">Features</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {/* Show Terminal Output Toggle */}
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="showTerminalOutput"
-                  checked={showTerminalOutput}
-                  onChange={(e) => setShowTerminalOutput(e.target.checked)}
-                  className="w-4 h-4 text-primary-600 bg-gray-100 border-gray-300 rounded focus:ring-primary-500 focus:ring-2"
-                />
-                <label htmlFor="showTerminalOutput" className="text-sm font-medium text-gray-900 dark:text-white cursor-pointer">
-                  Show terminal output
-                </label>
-              </div>
-
-              {/* Show Progress Bar Toggle */}
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="showProgressBar"
-                  checked={showProgressBar}
-                  onChange={(e) => setShowProgressBar(e.target.checked)}
-                  className="w-4 h-4 text-primary-600 bg-gray-100 border-gray-300 rounded focus:ring-primary-500 focus:ring-2"
-                />
-                <label htmlFor="showProgressBar" className="text-sm font-medium text-gray-900 dark:text-white cursor-pointer">
-                  Show progress bar
-                </label>
-              </div>
-
-              {/* Advanced Settings Toggle */}
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="useAdvancedSettings"
-                  checked={useAdvancedSettings}
-                  onChange={(e) => setUseAdvancedSettings(e.target.checked)}
-                  disabled={useCustomCommand}
-                  className="w-4 h-4 text-primary-600 bg-gray-100 border-gray-300 rounded focus:ring-primary-500 focus:ring-2 disabled:opacity-50"
-                />
-                <label htmlFor="useAdvancedSettings" className={`text-sm font-medium text-gray-900 dark:text-white cursor-pointer ${useCustomCommand ? 'opacity-50' : ''}`}>
-                  Use advanced settings
-                </label>
-              </div>
-
-              {/* Custom Command Toggle */}
-              <div className="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  id="useCustomCommand"
-                  checked={useCustomCommand}
-                  onChange={(e) => setUseCustomCommand(e.target.checked)}
-                  className="w-4 h-4 text-primary-600 bg-gray-100 border-gray-300 rounded focus:ring-primary-500 focus:ring-2"
-                />
-                <label htmlFor="useCustomCommand" className="text-sm font-medium text-gray-900 dark:text-white cursor-pointer">
-                  Use custom Ghostscript command
-                </label>
-              </div>
+        {showTerminalOutput && activeTab !== 'organize' && (
+          <section className="mt-4 rounded-[var(--radius)] border border-line bg-gray-900 p-4 text-gray-100" aria-label="Processing log">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-sm font-medium">Terminal output</h3>
+              <span className="text-xs text-gray-400">{state === 'loading' ? 'Live' : 'Ready'}</span>
             </div>
-          </div>
-
-          {/* Conditional Sub-panels */}
-          {(useCustomCommand || useAdvancedSettings) && (
-            <div className="mb-8 border-t border-muted-200 dark:border-gray-700 pt-6">
-              <div className="space-y-6">
-                {useCustomCommand ? (
-                  <div className="space-y-3">
-                    <label className="block text-sm font-medium text-gray-900 dark:text-white">
-                      Custom Command:
-                    </label>
-                    <input
-                      type="text"
-                      value={customCommand}
-                      onChange={(e) => setCustomCommand(e.target.value)}
-                      placeholder="e.g., -sDEVICE=pdfwrite -dPDFSETTINGS=/screen -dNOPAUSE -dQUIET -dBATCH -sOutputFile=output.pdf input.pdf"
-                      className="input font-mono text-sm"
-                    />
-                    <p className="text-xs text-muted-600 dark:text-muted-400">
-                      Enter full Ghostscript command arguments. Required: -sDEVICE= and -sOutputFile=
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {/* Advanced Settings Panel */}
-                    {useAdvancedSettings && (
-                      <div className="bg-muted-50 dark:bg-gray-700 border border-muted-200 dark:border-gray-600 rounded-xl p-6 space-y-6">
-                        <h4 className="text-lg font-semibold text-gray-900 dark:text-white border-b border-muted-200 dark:border-gray-600 pb-3">
-                          Advanced PDF Settings
-                        </h4>
-
-                        <div className="space-y-6">
-                          <div className="bg-white dark:bg-gray-800 p-4 rounded-xl border border-muted-200 dark:border-gray-600">
-                            <h5 className="text-base font-medium text-gray-900 dark:text-white mb-4 border-b border-muted-200 dark:border-gray-600 pb-2">
-                              Essential Settings
-                            </h5>
-
-                            <div className="space-y-4">
-                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                                <label className="text-sm font-medium text-gray-900 dark:text-white">
-                                  PDF Compatibility Level:
-                                </label>
-                                <select
-                                  value={advancedSettings.compatibilityLevel}
-                                  onChange={(e) => setAdvancedSettings(prev => ({
-                                    ...prev,
-                                    compatibilityLevel: e.target.value
-                                  }))}
-                                  className="input sm:w-48"
-                                >
-                                  <option value="1.3">PDF 1.3 (Acrobat 4)</option>
-                                  <option value="1.4">PDF 1.4 (Acrobat 5)</option>
-                                  <option value="1.5">PDF 1.5 (Acrobat 6)</option>
-                                  <option value="1.6">PDF 1.6 (Acrobat 7)</option>
-                                  <option value="1.7">PDF 1.7 (Acrobat 8)</option>
-                                </select>
-                              </div>
-
-                              <div className="flex items-center gap-3">
-                                <input
-                                  type="checkbox"
-                                  id="downsampleImages"
-                                  checked={advancedSettings.colorImageSettings.downsample}
-                                  onChange={(e) => setAdvancedSettings(prev => ({
-                                    ...prev,
-                                    colorImageSettings: {
-                                      ...prev.colorImageSettings,
-                                      downsample: e.target.checked
-                                    }
-                                  }))}
-                                  className="w-4 h-4 text-primary-600 bg-gray-100 border-gray-300 rounded focus:ring-primary-500 focus:ring-2"
-                                />
-                                <label htmlFor="downsampleImages" className="text-sm font-medium text-gray-900 dark:text-white cursor-pointer">
-                                  Downsample color images
-                                </label>
-                              </div>
-
-                              {advancedSettings.colorImageSettings.downsample && (
-                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                                  <label className="text-sm font-medium text-gray-900 dark:text-white">
-                                    Color Image Resolution (DPI):
-                                  </label>
-                                  <input
-                                    type="number"
-                                    value={advancedSettings.colorImageSettings.resolution}
-                                    onChange={(e) => setAdvancedSettings(prev => ({
-                                      ...prev,
-                                      colorImageSettings: {
-                                        ...prev.colorImageSettings,
-                                        resolution: parseInt(e.target.value) || 300
-                                      }
-                                    }))}
-                                    min="72"
-                                    max="1200"
-                                    className="input sm:w-32"
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
+            <div ref={terminalRef} className="max-h-40 overflow-y-auto rounded-[var(--radius)] bg-gray-950 p-3">
+              <pre className="whitespace-pre-wrap break-words font-mono text-xs text-gray-200">{terminalData || 'Processing output will appear here.'}</pre>
             </div>
-          )}
-
-          <div className="border-t border-muted-200 dark:border-gray-700 pt-6">
-            <div className="text-muted-600 dark:text-muted-300 mb-0">
-              <strong className="text-gray-900 dark:text-white inline-block mb-3">Privacy & Security:</strong>
-              <ul className="list-disc list-outside ml-5 space-y-1.5 marker:text-muted-400 dark:marker:text-gray-500">
-                <li>All processing is done locally in your browser using PDF.js, pdf-lib, and Ghostscript.</li>
-                <li>Nothing ever leaves your device - No uploads, No servers, No logs, No file names collected.</li>
-                <li>Fully open-source libraries.</li>
-                <li>No account required. No login. No email.</li>
-                <li>Your PDFs stay yours. Always.</li>
-              </ul>
-            </div>
-          </div>
+          </section>
+        )}
         </div>
+      </main>
 
         {/* Footer */}
-        <footer className="mt-4 border-t border-muted-200 dark:border-gray-800 pt-6 pb-4">
-          <div className="flex justify-between items-center">
-            <a
-              href="https://github.com/Gokul-Sloth/PDF-Pal"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-muted-500 dark:text-muted-400 hover:text-gray-900 dark:hover:text-white hover:bg-muted-100 dark:hover:bg-gray-800 transition-all duration-300"
-            >
-              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fillRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clipRule="evenodd" /></svg>
-              <span className="font-medium text-sm">GitHub</span>
-            </a>
-            <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white dark:bg-gray-800 shadow-sm border border-muted-200 dark:border-gray-700 hover:shadow-md transition-all duration-300 group cursor-default">
-              <svg className="w-4 h-4 text-primary-500 group-hover:scale-110 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
-              <p className="text-sm font-semibold tracking-wide text-muted-600 dark:text-muted-300">
-                &copy; {new Date().getFullYear()} Licensed under AGPLv3
-              </p>
+        <footer className="w-full border-t border-line py-4">
+          <div className="mx-auto flex w-full max-w-[1800px] flex-col items-center justify-center gap-3 px-4 text-sm sm:flex-row sm:justify-between sm:px-6 lg:px-8">
+            <div className="relative flex flex-wrap items-center justify-center gap-x-5 gap-y-1">
+              <a
+                href="https://github.com/Gokul-Sloth/PDF-Pal"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-link"
+              >
+                <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fillRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clipRule="evenodd" /></svg>
+                <span>GitHub</span>
+              </a>
+              <button
+                type="button"
+                ref={privacyTriggerRef}
+                aria-expanded={showPrivacyPopup}
+                aria-controls="privacy-popup"
+                onClick={() => setShowPrivacyPopup((open) => !open)}
+                className="text-link"
+              >
+                <ShieldIcon />
+                Privacy &amp; Security
+              </button>
+              {showPrivacyPopup && (
+                <div
+                  id="privacy-popup"
+                  ref={privacyPopupRef}
+                  role="region"
+                  aria-label="Privacy and security details"
+                  className="absolute bottom-full left-1/2 z-50 -translate-x-1/2 sm:left-0 sm:translate-x-0 mb-3 w-80 max-w-[calc(100vw-2rem)] popover fade-in p-5 text-left text-sm text-secondary"
+                >
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <h3 className="font-semibold text-ink">Privacy &amp; Security</h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowPrivacyPopup(false)}
+                      className="px-2 py-1 font-medium text-secondary transition-colors hover:bg-surface-hover hover:text-ink"
+                      aria-label="Close privacy details"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <ul className="list-disc space-y-1.5 pl-5 marker:text-line-strong">
+                    <li>All processing is done locally in your browser using PDF.js, pdf-lib, and Ghostscript.</li>
+                    <li>Nothing ever leaves your device - No uploads, No servers, No logs, No file names collected.</li>
+                    <li>Fully open-source libraries.</li>
+                    <li>No account required. No login. No email.</li>
+                    <li>Your PDFs stay yours. Always.</li>
+                  </ul>
+                </div>
+              )}
             </div>
+            <p className="text-sm text-secondary">&copy; 2026 · AGPLv3</p>
           </div>
         </footer>
-      </div>
+      {settingsOpen && (
+        <div
+          className="fade-in fixed inset-0 z-[100] bg-black/40"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSettingsOpen(false);
+          }}
+        >
+          <section
+            ref={settingsPanelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-title"
+            className="settings-panel absolute inset-y-0 right-0 flex h-full w-full max-w-full flex-col border-l border-line bg-surface shadow-lg sm:w-[380px]"
+          >
+            <header className="flex items-center justify-between border-b border-line px-5 py-4">
+              <h2 id="settings-title" className="text-lg font-semibold text-ink">Settings</h2>
+              <button
+                ref={settingsCloseRef}
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close settings"
+                title="Close settings"
+                className="icon-btn icon-btn-plain"
+              >
+                <svg aria-hidden="true" className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <path d="m18 6-12 12M6 6l12 12" />
+                </svg>
+              </button>
+            </header>
+
+            <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5">
+              <section>
+                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">General</h3>
+                <div className="divide-y divide-line">
+                  <SettingToggle
+                    id="setting-theme"
+                    label="Dark theme"
+                    description="Switch between light and dark."
+                    checked={darkMode}
+                    onChange={setDarkMode}
+                  />
+                  <SettingToggle
+                    id="setting-progress"
+                    label="Show progress bar"
+                    description="Display progress while processing."
+                    checked={showProgressBar}
+                    onChange={setShowProgressBar}
+                  />
+                </div>
+              </section>
+
+              <section>
+                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-secondary">Advanced</h3>
+                <div className="divide-y divide-line">
+                  <SettingToggle
+                    id="setting-terminal"
+                    label="Show terminal output"
+                    description="View raw processing logs."
+                    checked={showTerminalOutput}
+                    onChange={setShowTerminalOutput}
+                  />
+                  <SettingToggle
+                    id="setting-custom-command"
+                    label="Use custom Ghostscript command"
+                    description="For power users. Overrides presets."
+                    checked={useCustomCommand}
+                    onChange={setUseCustomCommand}
+                  />
+                  {useCustomCommand && (
+                    <div className="space-y-2 py-4">
+                      <label htmlFor="custom-command" className="block text-sm font-medium text-ink">Ghostscript command arguments</label>
+                      <textarea
+                        id="custom-command"
+                        rows="5"
+                        value={customCommand}
+                        onChange={(event) => setCustomCommand(event.target.value)}
+                        placeholder="-sDEVICE=pdfwrite -sOutputFile=output.pdf ..."
+                        className="input resize-y font-mono text-xs"
+                      />
+                      <p className="text-xs text-secondary">Include -sDEVICE= and -sOutputFile=.</p>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            <footer className="border-t border-line px-5 py-4">
+              <button
+                type="button"
+                onClick={resetSettings}
+                className="text-link"
+              >
+                Reset to defaults
+              </button>
+            </footer>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

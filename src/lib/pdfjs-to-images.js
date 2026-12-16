@@ -1,8 +1,5 @@
-import * as pdfjsLib from 'pdfjs-dist';
-
-// Use a stable CDN for the worker that precisely matches the version we just installed
-// This ensures Vite doesn't struggle to resolve standard WebWorkers without custom roll-up options
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
+// The worker is configured once, in ./pdfjs.js, and shared with the Organize feature.
+import { pdfjsLib } from './pdfjs.js';
 
 export async function convertPdfToImages(file, format = 'png', progressCallback = null) {
   const images = [];

@@ -15,3 +15,17 @@ export function isFileTooLarge(file, maxMb = 200) {
   if (!file) return false;
   return file.size > maxMb * 1024 * 1024;
 }
+
+/** Makes names unique for use in one archive: "a.pdf", "a.pdf" becomes "a.pdf", "a (2).pdf". */
+export const uniqueFilenames = (names) => {
+  const used = new Set();
+  return names.map((name) => {
+    const dot = name.lastIndexOf('.');
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    let candidate = name;
+    for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${base} (${n})${ext}`;
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+};

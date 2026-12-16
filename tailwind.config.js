@@ -8,6 +8,12 @@ export default {
   theme: {
     extend: {
       colors: {
+        // Semantic colors, defined as tokens in src/index.css
+        ink: 'var(--text)',
+        secondary: 'var(--text-secondary)',
+        line: { DEFAULT: 'var(--border)', strong: 'var(--border-strong)' },
+        surface: { DEFAULT: 'var(--surface)', subtle: 'var(--surface-subtle)', hover: 'var(--surface-hover)' },
+        danger: { DEFAULT: 'var(--danger)', surface: 'var(--danger-surface)', line: 'var(--danger-border)' },
         primary: {
           50: '#eff6ff',
           100: '#dbeafe',
